@@ -1,0 +1,315 @@
+From: ACK72 <acikom72@gmail.com>
+Date: Mon, 28 Sep 2026 22:56:33 +0900
+Subject: [PATCH] wifi: fairly service pending frames and batch ordinary TX kicks
+
+Bound and fairly schedule pending traffic across shared radios without
+stranding data capacity. Batch ordinary same-queue TX doorbells in groups
+of four; flush control, power-save, status and off-channel traffic promptly
+and flush on every exit, queue change, error or budget boundary.
+
+Consolidates former ACK72 patches 0016, 0028.
+
+diff --git a/mt76.h b/mt76.h
+index 3a4ab14..0567b4e 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -259,6 +259,9 @@ struct mt76_queue {
+ 	int buf_size;
+ 	bool stopped;
+ 	bool blocked;
++	/* Shared-hw worker admission state, separate from hardware credits. */
++	bool tx_pending_last;
++	u16 tx_pending_budget;
+ 
+ 	u8 buf_offset;
+ 	u16 flags;
+@@ -983,6 +986,7 @@ struct mt76_dev {
+ 	enum mt76_hwrro_mode hwrro_mode;
+ 
+ 	struct mt76_worker tx_worker;
++	u8 tx_pending_head;
+ 	struct napi_struct tx_napi;
+ 
+ 	spinlock_t token_lock;
+diff --git a/tx.c b/tx.c
+index 34a59c3..d955e30 100644
+--- a/tx.c
++++ b/tx.c
+@@ -552,6 +552,8 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
+ 
+ 	spin_lock(&q->lock);
+ 	idx = __mt76_tx_queue_skb(phy, qid, skb, wcid, txq->sta, &stop);
++	if (idx >= 0)
++		q->tx_pending_last = false;
+ 	spin_unlock(&q->lock);
+ 	if (idx < 0)
+ 		return idx;
+@@ -701,13 +703,21 @@ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid)
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule);
+ 
++struct mt76_tx_pending {
++	int budget;
++	bool reserve;
++	bool deferred;
++};
++
+ static int
+ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+-			       struct sk_buff_head *head)
++			       struct sk_buff_head *head,
++			       struct mt76_tx_pending *pending)
+ {
+ 	struct mt76_dev *dev = phy->dev;
+ 	struct ieee80211_sta *sta;
+-	struct mt76_queue *q;
++	struct mt76_queue *q, *kick_q = NULL;
++	unsigned int kick_count = 0;
+ 	struct sk_buff *skb;
+ 	int ret = 0;
+ 
+@@ -716,6 +726,21 @@ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 		int qid = skb_get_queue_mapping(skb);
++		int idx;
++		/* Keep single/control/status/port-control/offchannel frames immediate. */
++		bool batch = pending && head == &wcid->tx_pending &&
++			skb_queue_len(head) > 1 &&
++			!(info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
++					 IEEE80211_TX_CTL_NO_PS_BUFFER |
++					 IEEE80211_TX_STATUS_EOSP |
++					 IEEE80211_TX_CTL_SEND_AFTER_DTIM)) &&
++			!(info->control.flags & (IEEE80211_TX_CTRL_PORT_CTRL_PROTO |
++						 IEEE80211_TX_CTRL_PS_RESPONSE)) &&
++			((info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
++			 ieee80211_is_data_present(hdr->frame_control));
++
++		if (pending && !pending->budget)
++			break;
+ 
+ 		if ((dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) &&
+ 		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+@@ -732,24 +757,59 @@ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 			ret = -1;
+ 			break;
+ 		}
++		if (pending && pending->reserve && !q->tx_pending_budget) {
++			pending->deferred = true;
++			ret = -1;
++			break;
++		}
+ 
+ 		__skb_unlink(skb, head);
+ 		spin_unlock(&head->lock);
++		if (pending) {
++			pending->budget--;
++			if (pending->reserve)
++				q->tx_pending_budget--;
++		}
+ 
++		/* Never acquire a ring lock while holding the pending skb lock. */
++		if (kick_q && kick_q != q) {
++			spin_lock(&kick_q->lock);
++			dev->queue_ops->kick(dev, kick_q);
++			spin_unlock(&kick_q->lock);
++			kick_q = NULL;
++			kick_count = 0;
++		}
+ 		sta = wcid_to_sta(wcid);
+ 		spin_lock(&q->lock);
+-		__mt76_tx_queue_skb(phy, qid, skb, wcid, sta, NULL);
+-		dev->queue_ops->kick(dev, q);
++		idx = __mt76_tx_queue_skb(phy, qid, skb, wcid, sta, NULL);
++		if (idx >= 0 && pending)
++			q->tx_pending_last = true;
++		if (!batch || idx < 0 || !pending->budget ||
++		    (pending->reserve && !q->tx_pending_budget) ||
++		    mt76_txq_stopped(q) || ++kick_count >= 4) {
++			dev->queue_ops->kick(dev, q);
++			kick_q = NULL;
++			kick_count = 0;
++		} else {
++			kick_q = q;
++		}
+ 		spin_unlock(&q->lock);
+ 
+ 		spin_lock(&head->lock);
+ 	}
+ 	spin_unlock(&head->lock);
++	if (kick_q) {
++		spin_lock(&kick_q->lock);
++		dev->queue_ops->kick(dev, kick_q);
++		spin_unlock(&kick_q->lock);
++	}
+ 
+ 	return ret;
+ }
+ 
+-void mt76_txq_schedule_pending(struct mt76_phy *phy)
++static void
++__mt76_txq_schedule_pending(struct mt76_phy *phy,
++			   struct mt76_tx_pending *pending)
+ {
+ 	LIST_HEAD(tx_list);
+ 	int ret = 0;
+@@ -764,28 +824,47 @@ void mt76_txq_schedule_pending(struct mt76_phy *phy)
+ 	list_splice_init(&phy->tx_list, &tx_list);
+ 	while (!list_empty(&tx_list)) {
+ 		struct mt76_wcid *wcid;
++		int before = pending ? pending->budget : 0;
+ 
+ 		wcid = list_first_entry(&tx_list, struct mt76_wcid, tx_list);
+ 		list_del_init(&wcid->tx_list);
+ 
+ 		spin_unlock(&phy->tx_lock);
+ 		if (ret >= 0)
+-			ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_offchannel);
++			ret = mt76_txq_schedule_pending_wcid(phy, wcid,
++							  &wcid->tx_offchannel, pending);
+ 		if (ret >= 0 && !phy->offchannel)
+-			ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_pending);
++			ret = mt76_txq_schedule_pending_wcid(phy, wcid,
++							  &wcid->tx_pending, pending);
+ 		spin_lock(&phy->tx_lock);
+ 
+ 		if ((!skb_queue_empty(&wcid->tx_pending) ||
+ 		     !skb_queue_empty(&wcid->tx_offchannel)) &&
+ 		    list_empty(&wcid->tx_list))
+ 			list_add_tail(&wcid->tx_list, &phy->tx_list);
++
++		/* A blocked fallback must not undo rotation from the first pass. */
++		if (pending && ret < 0 && pending->budget == before &&
++		    !list_empty(&wcid->tx_list))
++			list_move(&wcid->tx_list, &tx_list);
++
++		if (pending && (!pending->budget || ret < 0))
++			break;
+ 	}
++	/* Unvisited WCIDs precede the just-serviced WCID on the next pass. */
++	list_splice(&tx_list, &phy->tx_list);
+ 	spin_unlock(&phy->tx_lock);
+ 
+ 	rcu_read_unlock();
+ 	local_bh_enable();
+ }
+ 
++void mt76_txq_schedule_pending(struct mt76_phy *phy)
++{
++	/* Channel changes and legacy callers keep their original drain behavior. */
++	__mt76_txq_schedule_pending(phy, NULL);
++}
++
+ void mt76_txq_schedule_all(struct mt76_phy *phy)
+ {
+ 	struct mt76_phy *main_phy = &phy->dev->phy;
+@@ -801,15 +880,106 @@ void mt76_txq_schedule_all(struct mt76_phy *phy)
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule_all);
+ 
++static void
++mt76_txq_schedule_shared(struct mt76_dev *dev, struct mt76_phy **phys, int nphy)
++{
++	struct mt76_tx_pending pending[ARRAY_SIZE(dev->phys) + 1];
++	struct mt76_queue *last_q = NULL;
++	bool reschedule = false;
++	int start, i, j;
++
++	for (i = 0; i < nphy; i++)
++		if (!list_empty(&phys[i]->tx_list))
++			break;
++	if (i == nphy) {
++		for (i = 0; i <= MT_TXQ_BK; i++)
++			mt76_txq_schedule(&dev->phy, i);
++		return;
++	}
++	start = dev->tx_pending_head % nphy;
++
++	/* Snapshot before any dequeue: aliases share one ring budget. Keep at
++	 * least half the available descriptors for the regular data scheduler.
++	 * With only one slot, admission history (not worker invocation count)
++	 * gives pending and regular traffic alternating opportunities.
++	 */
++	for (i = 0; i < nphy; i++) {
++		pending[i].budget = MT_TXQ_FREE_THR;
++		pending[i].reserve = true;
++		pending[i].deferred = false;
++		for (j = 0; j <= MT_TXQ_PSD; j++) {
++			struct mt76_queue *q = phys[i]->q_tx[j];
++			int free;
++
++			if (!q || q == last_q)
++				continue;
++			last_q = q;
++			free = max_t(int, (int)q->ndesc - MT_TXQ_FREE_THR -
++					 READ_ONCE(q->queued), 0);
++			q->tx_pending_budget = min_t(int, MT_TXQ_FREE_THR,
++						    free / 2);
++			if (free == 1 && !q->tx_pending_last)
++				q->tx_pending_budget = 1;
++		}
++	}
++
++	for (i = 0; i < nphy; i++) {
++		j = (start + i) % nphy;
++		__mt76_txq_schedule_pending(phys[j], &pending[j]);
++		if (pending[j].budget != MT_TXQ_FREE_THR)
++			dev->tx_pending_head = (j + 1) % nphy;
++	}
++
++	for (i = 0; i <= MT_TXQ_BK; i++)
++		mt76_txq_schedule(&dev->phy, i);
++
++	/* Do not strand reserved slots when there is no eligible regular data.
++	 * Only revisit lists actually deferred by the ring budget, retaining
++	 * the same per-PHY work budget across both phases.
++	 */
++	for (i = 0; i < nphy; i++) {
++		int before;
++
++		j = (start + i) % nphy;
++		before = pending[j].budget;
++		if (pending[j].deferred && before) {
++			pending[j].reserve = false;
++			__mt76_txq_schedule_pending(phys[j], &pending[j]);
++			if (pending[j].budget != before)
++				dev->tx_pending_head = (j + 1) % nphy;
++		}
++		if (!pending[j].budget && !list_empty(&phys[j]->tx_list))
++			reschedule = true;
++	}
++
++	/* A work budget must not leave frames waiting for a nonexistent future
++	 * completion. Full/blocked/reset queues make no progress and do not
++	 * self-reschedule, so this does not poll a stalled device.
++	 */
++	if (reschedule)
++		mt76_worker_schedule(&dev->tx_worker);
++}
++
+ void mt76_tx_worker_run(struct mt76_dev *dev)
+ {
++	struct mt76_phy *shared[ARRAY_SIZE(dev->phys) + 1];
+ 	struct mt76_phy *phy;
+-	int i;
++	int i, nphy = 1;
++
++	shared[0] = &dev->phy;
++	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
++		phy = dev->phys[i];
++		if (phy && phy != &dev->phy && phy->hw == dev->phy.hw)
++			shared[nphy++] = phy;
++	}
+ 
+-	mt76_txq_schedule_all(&dev->phy);
++	if (nphy > 1)
++		mt76_txq_schedule_shared(dev, shared, nphy);
++	else
++		mt76_txq_schedule_all(&dev->phy);
+ 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+ 		phy = dev->phys[i];
+-		if (!phy)
++		if (!phy || (nphy > 1 && phy->hw == dev->phy.hw))
+ 			continue;
+ 
+ 		mt76_txq_schedule_all(phy);
