@@ -1,0 +1,111 @@
+From: ACK72 <acikom72@gmail.com>
+Date: Mon, 28 Sep 2026 22:56:33 +0900
+Subject: [PATCH] wifi: mt76: npu: drop RX packets with an invalid fragment length
+
+mt76 a801adb ("wifi: mt76: npu: fix RX packet reassembly across NAPI
+polls") now keeps a partially received packet across polls and reads the
+descriptor only after DONE and dma_rmb(). That replaces the chain
+validation this patch used to carry. Three gaps remain:
+
+- the RX refill writes the buffer address right after clearing the
+  descriptor, without ordering the two writes for the NPU;
+- a fragment length of 0 or above the buffer reaches __skb_put() or
+  skb_add_rx_frag() unchecked;
+- a fragment that no longer fits the frags array keeps its page-pool page
+  forever.
+
+Order the refill with dma_wmb(), drop the whole packet when one of its
+fragments has an invalid length, also across polls, and return the page
+of a fragment that does not fit. A dropped packet counts against the poll
+budget like a delivered one.
+
+mt76 b0df9dce ("wifi: mt76: npu: acquire queue lock running npu napi")
+now holds the queue lock while it takes a packet from the ring, and hands
+the slots back only after the refill. A dropped packet leaves through the
+unlock path and no longer writes dma_idx itself.
+
+Consolidates former ACK72 patches 0013, 0027.
+
+diff --git a/mt76.h b/mt76.h
+index 9ed550d..0f86d31 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -259,6 +259,7 @@ struct mt76_queue {
+ 	int queued;
+ 	int buf_size;
+ 	int pending;
++	bool rx_drop;
+ 	bool stopped;
+ 	bool blocked;
+ 
+diff --git a/npu.c b/npu.c
+index bacc11a..f1761f2 100644
+--- a/npu.c
++++ b/npu.c
+@@ -36,7 +36,9 @@ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ 		e->dma_addr[0] = page_pool_get_dma_addr(page) + offset;
+ 
+ 		memset(&desc[q->head], 0, sizeof(*desc));
+-		desc[q->head].addr = e->dma_addr[0];
++		/* Publish the buffer only after clearing the previous completion. */
++		dma_wmb();
++		WRITE_ONCE(desc[q->head].addr, e->dma_addr[0]);
+ 
+ 		q->head = (q->head + 1) % q->ndesc;
+ 		q->queued++;
+@@ -67,8 +69,9 @@ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+ 	if (q->rx_head) {
+ 		dev_kfree_skb(q->rx_head);
+ 		q->rx_head = NULL;
+-		q->pending = 0;
+ 	}
++	q->pending = 0;
++	q->rx_drop = false;
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
+@@ -114,7 +117,21 @@ static int mt76_npu_rx_process_entry(struct napi_struct *napi)
+ 					e->dma_len[0],
+ 					page_pool_get_dma_dir(q->page_pool));
+ 
+-		if (!q->rx_head) {
++		/* A fragment that does not fit its buffer drops the packet. */
++		if (unlikely(!len || len > e->dma_len[0])) {
++			dev_err_ratelimited(dev->dev,
++					    "NPU RX invalid fragment length %d at %u\n",
++					    len, q->tail);
++			q->rx_drop = true;
++		}
++
++		if (q->rx_drop) {
++			mt76_put_page_pool_buf(e->buf, false);
++			if (q->rx_head) {
++				dev_kfree_skb(q->rx_head);
++				q->rx_head = NULL;
++			}
++		} else if (!q->rx_head) {
+ 			q->rx_head = napi_build_skb(e->buf, q->buf_size);
+ 			if (!q->rx_head) {
+ 				ret = -ENOMEM;
+@@ -133,12 +150,21 @@ static int mt76_npu_rx_process_entry(struct napi_struct *napi)
+ 				skb_add_rx_frag(q->rx_head, nr_frags, page,
+ 						e->buf - page_address(page),
+ 						len, q->buf_size);
++			else
++				mt76_put_page_pool_buf(e->buf, false);
+ 		}
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+ 	} while (--nframes > 0);
+ 
++	if (unlikely(q->rx_drop)) {
++		/* The dropped packet still counts against the poll budget. */
++		q->rx_drop = false;
++		q->pending = 0;
++		goto error_unlock;
++	}
++
+ 	skb = q->rx_head;
+ 	q->rx_head = NULL;
+ 	q->pending = 0;
