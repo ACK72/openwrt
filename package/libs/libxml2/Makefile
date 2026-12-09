@@ -100,6 +100,7 @@ define Build/InstallDev
 endef
 
 define Host/Install
+	$(RM) $(1)/bin/xml2-config
 	$(call Host/Install/Default)
 	mv $(1)/bin/xml2-config $(1)/bin/$(GNU_HOST_NAME)-xml2-config
 	$(LN) $(GNU_HOST_NAME)-xml2-config $(1)/bin/xml2-config
