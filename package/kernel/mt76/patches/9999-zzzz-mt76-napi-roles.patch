@@ -1,0 +1,93 @@
+From: ACK72 <ACK72@users.noreply.github.com>
+Subject: [PATCH] mt76: persist actual RX queue roles in threaded NAPI names
+
+--- a/dma.c
++++ b/dma.c
+@@ -1126,11 +1126,64 @@ int mt76_dma_rx_poll(struct napi_struct *napi, int budget)
+ }
+ EXPORT_SYMBOL_GPL(mt76_dma_rx_poll);
+ 
++/* Roles are mt76 RX queue identities, never allocation or NAPI ID order. */
++#if IS_ENABLED(CONFIG_ARCH_AIROHA)
++static const char *mt76_rx_queue_role(enum mt76_rxq_id qid)
++{
++	static const char * const roles[__MT_RXQ_MAX] = {
++		[MT_RXQ_MAIN] = "rx0",
++		[MT_RXQ_MCU] = "wm",
++		[MT_RXQ_MCU_WA] = "wa",
++		[MT_RXQ_BAND1] = "rx1",
++		[MT_RXQ_BAND1_WA] = "wa1",
++		[MT_RXQ_MAIN_WA] = "wa0",
++		[MT_RXQ_BAND2] = "rx2",
++		[MT_RXQ_BAND2_WA] = "wa2",
++		[MT_RXQ_RRO_BAND0] = "rro0",
++		[MT_RXQ_RRO_BAND1] = "rro1",
++		[MT_RXQ_RRO_BAND2] = "rro2",
++		[MT_RXQ_MSDU_PAGE_BAND0] = "pg0",
++		[MT_RXQ_MSDU_PAGE_BAND1] = "pg1",
++		[MT_RXQ_MSDU_PAGE_BAND2] = "pg2",
++		[MT_RXQ_TXFREE_BAND0] = "tf0",
++		[MT_RXQ_TXFREE_BAND1] = "tf1",
++		[MT_RXQ_TXFREE_BAND2] = "tf2",
++		[MT_RXQ_RRO_IND] = "ind",
++		[MT_RXQ_RRO_RXDMAD_C] = "rxd",
++		[MT_RXQ_NPU0] = "npu0",
++		[MT_RXQ_NPU1] = "npu1",
++	};
++
++	return (unsigned int)qid < ARRAY_SIZE(roles) ? roles[qid] : NULL;
++}
++
++#endif
++
++void mt76_rx_napi_add(struct mt76_dev *dev, enum mt76_rxq_id qid,
++		      int (*poll)(struct napi_struct *, int))
++{
++#if IS_ENABLED(CONFIG_ARCH_AIROHA)
++	const char *role = mt76_rx_queue_role(qid);
++	char name[IFNAMSIZ];
++
++	/* The Airoha kernel supplies persistent named NAPI registration.
++	 * Fall back rather than publish a truncated, ambiguous identity.
++	 */
++	if (is_mt7996(dev) && role && snprintf(name, sizeof(name), "napi/%s-%s",
++			     dev->napi_dev->name, role) < (int)sizeof(name)) {
++		netif_napi_add_weight_named(dev->napi_dev, &dev->napi[qid],
++					    poll, NAPI_POLL_WEIGHT, name);
++		return;
++	}
++#endif
++	netif_napi_add(dev->napi_dev, &dev->napi[qid], poll);
++}
++
+ static void
+ mt76_dma_rx_queue_init(struct mt76_dev *dev, enum mt76_rxq_id qid,
+ 		       int (*poll)(struct napi_struct *napi, int budget))
+ {
+-	netif_napi_add(dev->napi_dev, &dev->napi[qid], poll);
++	mt76_rx_napi_add(dev, qid, poll);
+ 	mt76_dma_rx_fill_buf(dev, &dev->q_rx[qid], false);
+ 	napi_enable(&dev->napi[qid]);
+ }
+--- a/dma.h
++++ b/dma.h
+@@ -168,6 +168,8 @@ enum mt76_dma_wed_ind_reason {
+ };
+ 
+ int mt76_dma_rx_poll(struct napi_struct *napi, int budget);
++void mt76_rx_napi_add(struct mt76_dev *dev, enum mt76_rxq_id qid,
++		      int (*poll)(struct napi_struct *, int));
+ void mt76_dma_attach(struct mt76_dev *dev);
+ void mt76_dma_cleanup(struct mt76_dev *dev);
+ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
+--- a/npu.c
++++ b/npu.c
+@@ -392,7 +392,7 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+ 	if (err)
+ 		goto out;
+ 
+-	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
++	mt76_rx_napi_add(dev, qid, mt76_npu_rx_poll);
+ 	mt76_npu_fill_rx_queue(dev, q);
+ 	napi_enable(&dev->napi[qid]);
+ out:
