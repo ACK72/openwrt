@@ -1,0 +1,876 @@
+From: ACK72 <ACK72@users.noreply.github.com>
+Subject: [PATCH] mt76: complete channel operations and fail closed on recovery errors
+
+Always complete aborted scan/ROC software state, propagate channel errors,
+restore cached context on failure, and keep TX blocked by RESET on every
+PHY after MCU timeout. Balance the channel worker park before recovery
+takes it once under the mutex. Reject survey queries during recovery and
+make a racing wait interruptible, preserving normal ACS serialization.
+
+Adapt Gilly 047 NPU full-reset parity, additionally checking the stock NPU
+stop/idle acknowledgement before reclaiming DMA rings and retaining stopped
+queues after a failed restart. Use one full reset attempt rather than ten under the device mutex.
+Preserve offload, ring sizes and the packet data path. No new PCIe bus-reset
+protocol is claimed here.
+
+Refresh beacon monitoring only after successful L1 recovery; add bounded
+error-only channel/beacon diagnostics without changing the loss threshold.
+Gilly source: 0aa0666de1366b69d5d73d98c19809affc1f76ed, patch 047.
+
+Rebased onto mt76 2026-10-08, which reports aborted scans and ROC to
+mac80211 during a reset itself. A failed channel set now aborts the scan
+of its own radio, and ROC expiry keeps the upstream MT76_RESTART rule.
+
+Rebased onto mt76 2026-10-28, which aborts a running scan in change_chanctx
+itself and loads the beacon monitor interval once with acquire semantics.
+Only the failure warning remains in change_chanctx, and the beacon loss
+diagnostics use the loaded interval.
+
+Rebased onto mt76 2026-12-08. Upstream now returns to the operating
+channel after a failed ROC start and after an L1 recovery, and runs the
+scan and ROC works under the wiphy lock. The delayed work that retried a
+failed return is dropped: it set the channel without the wiphy lock, which
+upstream now requires for the beacon upload of a channel set. A scan whose
+return fails is reported as aborted instead.
+
+Upstream also hands an L1 handshake that times out to a full reset. Keep
+that, and also send an NPU set-up failure at the end of an L1 recovery to
+the full reset. Fail closed only where no reset can help: the NPU does not
+acknowledge idle, the PCIe registers read back as all ones, or the single
+full reset attempt fails. The AIR_TIME event bound of the former 9999-x
+patch is upstream as well (5ee69a63).
+
+--- a/channel.c
++++ b/channel.c
+@@ -22,11 +22,22 @@ static int
+ mt76_phy_update_channel(struct mt76_phy *phy,
+ 			struct ieee80211_chanctx_conf *conf)
+ {
++	struct mt76_chanctx *old_ctx = phy->chanctx;
++	struct cfg80211_chan_def old_chandef = phy->main_chandef;
++	bool old_radar = phy->radar_enabled;
++	int ret;
++
+ 	phy->radar_enabled = conf->radar_enabled;
+ 	phy->main_chandef = conf->def;
+ 	phy->chanctx = (struct mt76_chanctx *)conf->drv_priv;
+ 
+-	return __mt76_set_channel(phy, &phy->main_chandef, false);
++	ret = __mt76_set_channel(phy, &phy->main_chandef, false);
++	if (ret) {
++		phy->chanctx = old_ctx;
++		phy->main_chandef = old_chandef;
++		phy->radar_enabled = old_radar;
++	}
++	return ret;
+ }
+ 
+ static void mt76_phy_mac_work_restart(struct mt76_phy *phy)
+@@ -53,6 +64,8 @@ int mt76_add_chanctx(struct ieee80211_hw *hw,
+ 
+ 	if (mt76_phy_scanning(phy))
+ 		mt76_abort_scan(dev);
++	if (phy->roc_vif)
++		mt76_abort_roc(phy);
+ 
+ 	mutex_lock(&dev->mutex);
+ 	if (!phy->chanctx)
+@@ -78,6 +91,8 @@ void mt76_remove_chanctx(struct ieee80211_hw *hw,
+ 
+ 	if (mt76_phy_scanning(phy))
+ 		mt76_abort_scan(dev);
++	if (phy->roc_vif)
++		mt76_abort_roc(phy);
+ 
+ 	mutex_lock(&dev->mutex);
+ 	if (phy->chanctx == ctx)
+@@ -108,7 +123,9 @@ void mt76_change_chanctx(struct ieee80211_hw *hw,
+ 	cancel_delayed_work_sync(&phy->mac_work);
+ 
+ 	mutex_lock(&dev->mutex);
+-	mt76_phy_update_channel(phy, conf);
++	if (mt76_phy_update_channel(phy, conf))
++		dev_warn_ratelimited(dev->dev, "channel context update failed on band %u\n",
++				     phy->band_idx);
+ 	mutex_unlock(&dev->mutex);
+ }
+ EXPORT_SYMBOL_GPL(mt76_change_chanctx);
+@@ -227,6 +244,8 @@ int mt76_switch_vif_chanctx(struct ieee80211_hw *hw,
+ 		if (phy->chanctx != new_ctx) {
+ 			if (mt76_phy_scanning(phy))
+ 				mt76_abort_scan(dev);
++			if (phy->roc_vif)
++				mt76_abort_roc(phy);
+ 
+ 			cancel_delayed_work_sync(&phy->mac_work);
+ 			need_update[phy->band_idx] = true;
+@@ -243,10 +262,6 @@ int mt76_switch_vif_chanctx(struct ieee80211_hw *hw,
+ 		new_ctx = (struct mt76_chanctx *)v->new_ctx->drv_priv;
+ 		phy = new_ctx->phy;
+ 
+-		if (mode == CHANCTX_SWMODE_SWAP_CONTEXTS && old_phy->chanctx &&
+-		    old_phy->chanctx == old_ctx && phy != old_phy)
+-			old_phy->chanctx = NULL;
+-
+ 		if (need_update[phy->band_idx]) {
+ 			ret = mt76_phy_update_channel(phy, v->new_ctx);
+ 			if (ret)
+@@ -255,6 +270,10 @@ int mt76_switch_vif_chanctx(struct ieee80211_hw *hw,
+ 			need_update[phy->band_idx] = false;
+ 		}
+ 
++		if (mode == CHANCTX_SWMODE_SWAP_CONTEXTS && old_phy->chanctx &&
++		    old_phy->chanctx == old_ctx && phy != old_phy)
++			old_phy->chanctx = NULL;
++
+ 		mlink = mt76_vif_conf_link(dev, v->vif, v->link_conf);
+ 		if (!mlink)
+ 			continue;
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1148,9 +1148,16 @@ int __mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
+ 		       bool offchannel)
+ {
+ 	struct mt76_dev *dev = phy->dev;
++	struct cfg80211_chan_def old_chandef = phy->chandef;
++	struct cfg80211_chan_def old_main = phy->main_chandef;
++	struct mt76_channel_state *old_state = phy->chan_state;
++	bool old_offchannel = phy->offchannel;
+ 	int timeout = HZ / 5;
+ 	int ret;
+ 
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state))
++		return -EIO;
++
+ 	mt76_worker_disable(&dev->tx_worker);
+ 	mt76_txq_schedule_pending(phy);
+ 
+@@ -1174,7 +1181,25 @@ int __mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
+ 
+ 	ret = dev->drv->set_channel(phy);
+ 
+-	clear_bit(MT76_RESET, &phy->state);
++	/* Balance our park before recovery takes the mutex and parks once.
++	 * RESET on every PHY keeps the TX worker from submitting any frames.
++	 */
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state)) {
++		int i;
++
++		for (i = 0; i < ARRAY_SIZE(dev->phys); i++)
++			if (dev->phys[i])
++				set_bit(MT76_RESET, &dev->phys[i]->state);
++		ret = ret ? ret : -EIO;
++	} else {
++		clear_bit(MT76_RESET, &phy->state);
++	}
++	if (ret) {
++		phy->chandef = old_chandef;
++		phy->main_chandef = old_main;
++		phy->chan_state = old_state;
++		phy->offchannel = old_offchannel;
++	}
+ 	mt76_worker_enable(&dev->tx_worker);
+ 	mt76_worker_schedule(&dev->tx_worker);
+ 
+@@ -1238,7 +1263,18 @@ int mt76_get_survey(struct ieee80211_hw *hw, int idx,
+ 	int phy_idx = 0;
+ 	int ret = 0;
+ 
+-	mutex_lock(&dev->mutex);
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state))
++		return -EIO;
++	/* Normal ACS queries must serialize, not fail on transient contention.
++	 * Allow a terminating signal to interrupt a query racing with reset.
++	 */
++	ret = mutex_lock_interruptible(&dev->mutex);
++	if (ret)
++		return ret;
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state)) {
++		ret = -EIO;
++		goto out;
++	}
+ 
+ 	for (phy_idx = 0; phy_idx < ARRAY_SIZE(dev->phys); phy_idx++) {
+ 		sband = NULL;
+@@ -2882,10 +2918,16 @@ void mt76_rx_beacon(struct mt76_phy *phy, struct sk_buff *skb)
+ }
+ EXPORT_SYMBOL_GPL(mt76_rx_beacon);
+ 
++struct mt76_beacon_mon_data {
++	struct mt76_phy *phy;
++	bool reset;
++};
++
+ static void mt76_beacon_mon_iter(void *data, u8 *mac,
+ 				 struct ieee80211_vif *vif)
+ {
+-	struct mt76_phy *phy = data;
++	struct mt76_beacon_mon_data *mon = data;
++	struct mt76_phy *phy = mon->phy;
+ 	struct mt76_vif_link *mlink = (struct mt76_vif_link *)vif->drv_priv;
+ 	struct mt76_vif_data *mvif = mlink->mvif;
+ 	int link_id;
+@@ -2910,20 +2952,46 @@ static void mt76_beacon_mon_iter(void *data, u8 *mac,
+ 		if (mt76_vif_link_phy(mlink) != phy)
+ 			continue;
+ 
++		if (mon->reset) {
++			WRITE_ONCE(mlink->beacon_mon_last, jiffies);
++			continue;
++		}
+ 		if (time_after(jiffies,
+ 			       READ_ONCE(mlink->beacon_mon_last) +
+-			       MT76_BEACON_MON_MAX_MISS * interval))
++			       MT76_BEACON_MON_MAX_MISS * interval)) {
++			dev_warn_ratelimited(phy->dev->dev,
++				"beacon loss: band=%u link=%d age=%ums threshold=%ums scan=%d roc=%d tokens=%d\n",
++				phy->band_idx, link_id,
++				jiffies_to_msecs(jiffies - READ_ONCE(mlink->beacon_mon_last)),
++				jiffies_to_msecs(MT76_BEACON_MON_MAX_MISS * interval),
++				test_bit(MT76_SCANNING, &phy->state),
++				!!phy->roc_vif, READ_ONCE(phy->dev->token_count));
+ 			ieee80211_beacon_loss(vif);
++		}
+ 	}
+ }
+ 
+ void mt76_beacon_mon_check(struct mt76_phy *phy)
+ {
+-	if (phy->offchannel)
++	struct mt76_beacon_mon_data mon = { .phy = phy };
++
++	if (phy->offchannel || test_bit(MT76_RESET, &phy->state) ||
++	    test_bit(MT76_MCU_RESET, &phy->dev->phy.state))
+ 		return;
+ 
+ 	ieee80211_iterate_active_interfaces_atomic(phy->hw,
+ 		IEEE80211_IFACE_ITER_RESUME_ALL,
+-		mt76_beacon_mon_iter, phy);
++		mt76_beacon_mon_iter, &mon);
+ }
+ EXPORT_SYMBOL_GPL(mt76_beacon_mon_check);
++
++void mt76_beacon_mon_reset(struct mt76_phy *phy)
++{
++	struct mt76_beacon_mon_data mon = { .phy = phy, .reset = true };
++
++	/* Recovery downtime is not a missed-beacon interval on a working radio. */
++	ieee80211_iterate_active_interfaces_atomic(phy->hw,
++		IEEE80211_IFACE_ITER_RESUME_ALL,
++		mt76_beacon_mon_iter, &mon);
++}
++EXPORT_SYMBOL_GPL(mt76_beacon_mon_reset);
+--- a/mt76.h
++++ b/mt76.h
+@@ -1836,6 +1836,7 @@ void mt76_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif);
+ void mt76_scan_rx_beacon(struct mt76_phy *phy, struct ieee80211_channel *chan);
+ void mt76_rx_beacon(struct mt76_phy *phy, struct sk_buff *skb);
+ void mt76_beacon_mon_check(struct mt76_phy *phy);
++void mt76_beacon_mon_reset(struct mt76_phy *phy);
+ void mt76_sw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		  const u8 *mac);
+ void mt76_sw_scan_complete(struct ieee80211_hw *hw,
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -980,13 +980,19 @@ mt7996_wed_int_agent_disable(struct mt7996_dev *dev,
+ 		dev_warn(dev->mt76.dev, "WED interrupt agent still busy\n");
+ }
+ 
+-void mt7996_dma_reset(struct mt7996_dev *dev, bool force)
++int mt7996_dma_reset(struct mt7996_dev *dev, bool force)
+ {
+ 	struct mt76_phy *phy2 = dev->mt76.phys[MT_BAND1];
+ 	struct mt76_phy *phy3 = dev->mt76.phys[MT_BAND2];
+ 	u32 hif1_ofs = MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0);
+ 	int i;
+ 
++	/* Do not reclaim rings through an already inaccessible PCIe device. */
++	if (mt76_rr(dev, MT_HW_REV) == ~0U) {
++		dev_err(dev->mt76.dev, "PCIe registers inaccessible before DMA reset\n");
++		return -EIO;
++	}
++
+ 	mt76_clear(dev, MT_WFDMA0_GLO_CFG,
+ 		   MT_WFDMA0_GLO_CFG_TX_DMA_EN |
+ 		   MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+@@ -1024,6 +1030,10 @@ void mt7996_dma_reset(struct mt7996_dev *dev, bool force)
+ 		mt7996_wed_int_agent_disable(dev, &dev->mt76.mmio.wed);
+ 		mt7996_wfsys_reset(dev);
+ 	}
++	if (mt76_rr(dev, MT_HW_REV) == ~0U) {
++		dev_err(dev->mt76.dev, "PCIe registers inaccessible after WFSYS reset\n");
++		return -EIO;
++	}
+ 
+ 	if (dev->hif2 && mtk_wed_device_active(&dev->mt76.mmio.wed_hif2))
+ 		mtk_wed_device_dma_reset(&dev->mt76.mmio.wed_hif2);
+@@ -1073,6 +1083,7 @@ void mt7996_dma_reset(struct mt7996_dev *dev, bool force)
+ 	}
+ 
+ 	mt7996_dma_enable(dev, !force);
++	return 0;
+ }
+ 
+ void mt7996_dma_rx_napi_disable(struct mt7996_dev *dev)
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2496,6 +2496,51 @@ mt7996_wed_stop(struct mt7996_dev *dev)
+ 		mtk_wed_device_stop(&dev->mt76.mmio.wed);
+ }
+ 
++static bool mt7996_reset_rx_owned(struct mt7996_dev *dev, int i)
++{
++	struct mt76_queue *q = &dev->mt76.q_rx[i];
++
++	if (!q->ndesc || mt76_queue_is_npu_txfree(q))
++		return false;
++	if ((mtk_wed_device_active(&dev->mt76.mmio.wed) ||
++	     mt76_npu_device_active(&dev->mt76)) && mt76_queue_is_wed_rro(q))
++		return false;
++	return true;
++}
++
++static void
++mt7996_reset_disconnect(void *data, u8 *mac, struct ieee80211_vif *vif)
++{
++	/* Queue mac80211 teardown; it must not run under the mt76 mutex. */
++	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
++		ieee80211_connection_loss(vif);
++}
++
++static void mt7996_reset_failed(struct mt7996_dev *dev, int err)
++{
++	struct mt7996_phy *phy;
++
++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++	mt7996_for_each_phy(dev, phy)
++		set_bit(MT76_RESET, &phy->mt76->state);
++	/* The recovery caller already owns the TX worker park. */
++	ieee80211_stop_queues(mt76_hw(dev));
++	mt7996_irq_disable(dev, ~0);
++	mt76_wr(dev, MT_INT_MASK_CSR, 0);
++	if (dev->hif2)
++		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
++	mt76_npu_disable_irqs(&dev->mt76);
++	/* Fail subsequent MCU requests immediately. Retain DMA-owned buffers. */
++	atomic_set(&dev->mt76.bus_hung, 1);
++	/* Mask hardware first; failed also guards all subsequent register IO. */
++	WRITE_ONCE(dev->recovery.failed, true);
++	wake_up(&dev->mt76.mcu.wait);
++	ieee80211_iterate_active_interfaces_atomic(mt76_hw(dev),
++		IEEE80211_IFACE_ITER_RESUME_ALL, mt7996_reset_disconnect, dev);
++	dev_err(dev->mt76.dev,
++		"recovery failed (%d); queues stopped, device restart required\n", err);
++}
++
+ static int
+ mt7996_mac_restart(struct mt7996_dev *dev)
+ {
+@@ -2525,36 +2570,31 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 	mt7996_for_each_phy(dev, phy)
+ 		mt76_txq_schedule_all(phy->mt76);
+ 
+-	/* disable all tx/rx napi */
+-	mt76_worker_disable(&dev->mt76.tx_worker);
++	/* The full-reset caller parked TX; now disable host-owned NAPI. */
+ 	mt76_for_each_q_rx(mdev, i) {
+-		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
+-			continue;
+-
+-		if (mdev->q_rx[i].ndesc)
++		if (mt7996_reset_rx_owned(dev, i))
+ 			napi_disable(&dev->mt76.napi[i]);
+ 	}
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+-	/* token reinit */
+-	mt7996_tx_token_put(dev);
+-	idr_init(&dev->mt76.token);
+-
+-	mt7996_dma_reset(dev, true);
++	ret = mt7996_dma_reset(dev, true);
++	if (!ret) {
++		mt7996_tx_token_put(dev);
++		idr_init(&dev->mt76.token);
++	}
+ 
+ 	mt76_for_each_q_rx(mdev, i) {
+-		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
+-			continue;
+-
+-		if (mdev->q_rx[i].ndesc) {
++		if (mt7996_reset_rx_owned(dev, i)) {
+ 			napi_enable(&dev->mt76.napi[i]);
+-			local_bh_disable();
+-			napi_schedule(&dev->mt76.napi[i]);
+-			local_bh_enable();
++			if (!ret) {
++				local_bh_disable();
++				napi_schedule(&dev->mt76.napi[i]);
++				local_bh_enable();
++			}
+ 		}
+ 	}
++	if (ret)
++		goto out;
+ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	clear_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state);
+ 
+@@ -2601,6 +2641,10 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 				     MT_INT_TX_RX_DONE_EXT);
+ 	}
+ 
++	ret = __mt7996_npu_hw_init(dev);
++	if (ret)
++		goto out;
++
+ 	/* set the necessary init items */
+ 	ret = mt7996_mcu_set_eeprom(dev);
+ 	if (ret)
+@@ -2637,11 +2681,15 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 	}
+ 
+ out:
++	/* Balance NAPI even on failure; IRQs stay masked by the caller. */
++	napi_enable(&dev->mt76.tx_napi);
++	if (ret)
++		return ret;
++
+ 	/* reset done */
+ 	mt7996_for_each_phy(dev, phy)
+ 		clear_bit(MT76_RESET, &phy->mt76->state);
+ 
+-	napi_enable(&dev->mt76.tx_napi);
+ 	local_bh_disable();
+ 	napi_schedule(&dev->mt76.tx_napi);
+ 	local_bh_enable();
+@@ -2791,14 +2839,14 @@ mt7996_mac_reset_vif_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+ 	eth_zero_addr(priv->deflink.bmc_bssid);
+ }
+ 
+-static void
++static int
+ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ {
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+ 	struct mt7996_twt_flow *flow, *tmp;
+ 	struct mt7996_phy *phy;
+ 	LIST_HEAD(list);
+-	int i;
++	int ret;
+ 
+ 	dev->recovery.hw_full_reset = true;
+ 
+@@ -2806,6 +2854,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	wake_up(&dev->mt76.mcu.wait);
+ 	ieee80211_stop_queues(hw);
++	mt7996_for_each_phy(dev, phy)
++		set_bit(MT76_RESET, &phy->mt76->state);
+ 
+ 	cancel_work_sync(&dev->wed_rro.work);
+ 	mt7996_for_each_phy(dev, phy)
+@@ -2817,16 +2867,24 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 		mt76_abort_roc(phy->mt76);
+ 	wiphy_unlock(hw->wiphy);
+ 
++	/* Channel changes balance their own park under this mutex first. */
++	mutex_lock(&dev->mt76.mutex);
++	mt76_worker_disable(&dev->mt76.tx_worker);
++	mutex_unlock(&dev->mt76.mutex);
++
++	/* This helper takes mt76.mutex. No DMA reclamation before idle ACK. */
++	ret = mt7996_npu_hw_stop(dev);
++	if (ret)
++		goto failed;
++
+ 	mutex_lock(&dev->mt76.mutex);
+ 	mt76_put_kept_links(&dev->mt76);
+-	for (i = 0; i < 10; i++) {
+-		if (!mt7996_mac_restart(dev))
+-			break;
++	ret = mt7996_mac_restart(dev);
++	if (ret) {
++		mutex_unlock(&dev->mt76.mutex);
++		goto failed;
+ 	}
+ 
+-	if (i == 10)
+-		dev_err(dev->mt76.dev, "chip full reset failed\n");
+-
+ 	if (dev->rdd2_phy)
+ 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+ 
+@@ -2887,6 +2945,12 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	ieee80211_wake_queues(mt76_hw(dev));
+ 
+ 	ieee80211_restart_hw(mt76_hw(dev));
++	return 0;
++
++failed:
++	mt7996_reset_failed(dev, ret);
++	dev->recovery.hw_full_reset = false;
++	return ret;
+ }
+ 
+ /* an L1 recovery frees the beacon templates and the AP Removal Timer counts
+@@ -2967,10 +3031,12 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	struct ieee80211_hw *hw;
+ 	struct mt7996_dev *dev;
+ 	struct mt7996_phy *phy;
+-	int i;
++	int i, ret;
+ 
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+ 	hw = mt76_hw(dev);
++	if (READ_ONCE(dev->recovery.failed))
++		return;
+ 
+ 	/* chip full reset */
+ 	if (dev->recovery.restart) {
+@@ -2983,7 +3049,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		else
+ 			dev->recovery.wm_reset_count++;
+ 
+-		mt7996_mac_full_reset(dev);
++		if (mt7996_mac_full_reset(dev))
++			return;
+ 
+ 		/* enable mcu irq */
+ 		mt7996_irq_enable(dev, MT_INT_MCU_CMD);
+@@ -3004,7 +3071,6 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		 wiphy_name(hw->wiphy));
+ 
+ 	mt7996_wed_stop(dev);
+-	mt7996_npu_hw_stop(dev);
+ 	ieee80211_stop_queues(mt76_hw(dev));
+ 
+ 	set_bit(MT76_RESET, &dev->mphy.state);
+@@ -3020,10 +3086,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		set_bit(MT76_RESET, &phy->mt76->state);
+ 		cancel_delayed_work_sync(&phy->mt76->mac_work);
+ 	}
++	/* Channel changes balance their own park under this mutex first. */
++	mutex_lock(&dev->mt76.mutex);
++	mt76_worker_disable(&dev->mt76.tx_worker);
++	mutex_unlock(&dev->mt76.mutex);
++
++	/* No DMA reclamation before the NPU acknowledges that it is idle. A
++	 * full reset reclaims the rings too, so there is nothing to fall back to.
++	 */
++	ret = mt7996_npu_hw_stop(dev);
++	if (ret) {
++		mt7996_reset_failed(dev, ret);
++		wiphy_unlock(hw->wiphy);
++		return;
++	}
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+-	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+ 		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+ 		    mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+@@ -3044,7 +3123,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	if (!mt7996_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE))
+ 		goto abort;
+ 
+-	mt7996_dma_reset(dev, false);
++	ret = mt7996_dma_reset(dev, false);
++	if (ret)
++		goto failed;
+ 
+ 	mt7996_tx_token_put(dev);
+ 	idr_init(&dev->mt76.token);
+@@ -3082,11 +3163,15 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 				     MT_INT_TX_RX_DONE_EXT);
+ 	}
+ 
+-	__mt7996_npu_hw_init(dev);
++	/* the full reset sets up the NPU again with the reloaded firmware */
++	if (__mt7996_npu_hw_init(dev))
++		goto abort;
+ 
+ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+-	mt7996_for_each_phy(dev, phy)
++	mt7996_for_each_phy(dev, phy) {
++		mt76_beacon_mon_reset(phy->mt76);
+ 		clear_bit(MT76_RESET, &phy->mt76->state);
++	}
+ 
+ 	mt7996_mac_reset_napi_enable(dev);
+ 
+@@ -3117,6 +3202,17 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 
+ abort:
+ 	mt7996_mac_reset_l1_abort(dev);
++	return;
++
++failed:
++	mt7996_reset_failed(dev, ret);
++	mt76_for_each_q_rx(&dev->mt76, i) {
++		if (mt7996_reset_rx_owned(dev, i))
++			napi_enable(&dev->mt76.napi[i]);
++	}
++	napi_enable(&dev->mt76.tx_napi);
++	mutex_unlock(&dev->mt76.mutex);
++	wiphy_unlock(hw->wiphy);
+ }
+ 
+ /* firmware coredump */
+@@ -3192,7 +3288,7 @@ void mt7996_reset(struct mt7996_dev *dev)
+ {
+ 	spin_lock_bh(&dev->mt76.lock);
+ 
+-	if (!dev->recovery.hw_init_done)
++	if (!dev->recovery.hw_init_done || READ_ONCE(dev->recovery.failed))
+ 		goto out;
+ 
+ 	if (dev->recovery.hw_full_reset)
+@@ -3484,6 +3580,10 @@ void mt7996_mac_work(struct work_struct *work)
+ 
+ 	mutex_lock(&mphy->dev->mutex);
+ 
++	if (test_bit(MT76_MCU_RESET, &mphy->dev->phy.state)) {
++		mutex_unlock(&mphy->dev->mutex);
++		return;
++	}
+ 	mt76_update_survey(mphy);
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1036,8 +1036,9 @@ int mt7996_set_channel(struct mt76_phy *mphy)
+ 		mt7996_mac_update_beacons(phy);
+ 
+ out:
+-	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
+-				     MT7996_WATCHDOG_TIME);
++	if (!test_bit(MT76_MCU_RESET, &mphy->dev->phy.state))
++		ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
++					     MT7996_WATCHDOG_TIME);
+ 
+ 	return ret;
+ }
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -9084,6 +9084,7 @@ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag)
+ 	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
+ 	int freq1 = chandef->center_freq1;
+ 	u8 band_idx = phy->mt76->band_idx;
++	unsigned long started = jiffies;
+ 	bool scan;
+ 	int ret;
+ 	struct {
+@@ -9151,6 +9152,12 @@ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag)
+ 				&req, sizeof(req), true);
+ 	if (!ret && tag == UNI_CHANNEL_SWITCH && !scan)
+ 		phy->fw_offchannel = false;
++	if (ret)
++		dev_err_ratelimited(dev->mt76.dev,
++			"channel command failed: tag=%u band=%u ctrl=%u center=%u bw=%u reason=%u scan=%d roc=%d elapsed=%ums err=%d\n",
++			tag, band_idx, req.control_ch, req.center_ch, req.bw,
++			req.switch_reason, test_bit(MT76_SCANNING, &phy->mt76->state),
++			!!phy->mt76->roc_vif, jiffies_to_msecs(jiffies - started), ret);
+ 
+ 	return ret;
+ }
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -398,6 +398,11 @@ void mt7996_memcpy_fromio(struct mt7996_dev *dev, void *buf, u32 offset,
+ 	u32 addr = __mt7996_reg_addr(dev, offset);
+ 	unsigned long flags;
+ 
++	if (unlikely(READ_ONCE(dev->recovery.failed))) {
++		memset(buf, 0xff, len);
++		return;
++	}
++
+ 	if (addr != INVALID_REG_ADDR) {
+ 		memcpy_fromio(buf, dev->mt76.mmio.regs + addr, len);
+ 		return;
+@@ -415,6 +420,9 @@ static u32 mt7996_rr(struct mt76_dev *mdev, u32 offset)
+ 	u32 addr = __mt7996_reg_addr(dev, offset), val;
+ 	unsigned long flags;
+ 
++	if (unlikely(READ_ONCE(dev->recovery.failed)))
++		return ~0U;
++
+ 	if (addr != INVALID_REG_ADDR)
+ 		return dev->bus_ops->rr(mdev, addr);
+ 
+@@ -431,6 +439,9 @@ static void mt7996_wr(struct mt76_dev *mdev, u32 offset, u32 val)
+ 	u32 addr = __mt7996_reg_addr(dev, offset);
+ 	unsigned long flags;
+ 
++	if (unlikely(READ_ONCE(dev->recovery.failed)))
++		return;
++
+ 	if (addr != INVALID_REG_ADDR) {
+ 		dev->bus_ops->wr(mdev, addr, val);
+ 		return;
+@@ -447,6 +458,9 @@ static u32 mt7996_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ 	u32 addr = __mt7996_reg_addr(dev, offset);
+ 	unsigned long flags;
+ 
++	if (unlikely(READ_ONCE(dev->recovery.failed)))
++		return ~0U;
++
+ 	if (addr != INVALID_REG_ADDR)
+ 		return dev->bus_ops->rmw(mdev, addr, mask, val);
+ 
+@@ -743,6 +757,8 @@ void mt7996_dual_hif_set_irq_mask(struct mt7996_dev *dev, bool write_reg,
+ static void mt7996_rx_poll_complete(struct mt76_dev *mdev,
+ 				    enum mt76_rxq_id q)
+ {
++	if (atomic_read(&mdev->bus_hung))
++		return;
+ 	if (q == MT_RXQ_NPU0 || q == MT_RXQ_NPU1) {
+ 		struct airoha_npu *npu;
+ 
+@@ -765,6 +781,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+ 	struct mtk_wed_device *wed_hif2 = &dev->mt76.mmio.wed_hif2;
+ 	u32 i, intr, mask, intr1 = 0;
+ 
++	if (READ_ONCE(dev->recovery.failed))
++		return;
++
+ 	if (dev->hif2 && mtk_wed_device_active(wed_hif2)) {
+ 		mtk_wed_device_irq_set_mask(wed_hif2, 0);
+ 		intr1 = mtk_wed_device_irq_get(wed_hif2,
+@@ -829,6 +848,9 @@ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance)
+ {
+ 	struct mt7996_dev *dev = dev_instance;
+ 
++	if (READ_ONCE(dev->recovery.failed))
++		return IRQ_NONE;
++
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mtk_wed_device_irq_set_mask(&dev->mt76.mmio.wed, 0);
+ 	else
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -715,6 +715,7 @@ struct mt7996_dev {
+ 		bool hw_full_reset;
+ 		bool hw_init_done;
+ 		bool restart;
++		bool failed;
+ 	} recovery;
+ 
+ 	struct {
+@@ -1033,7 +1034,7 @@ int mt7996_eeprom_get_target_power(struct mt7996_dev *dev,
+ s8 mt7996_eeprom_get_power_delta(struct mt7996_dev *dev, int band);
+ bool mt7996_eeprom_has_background_radar(struct mt7996_dev *dev);
+ int mt7996_dma_init(struct mt7996_dev *dev);
+-void mt7996_dma_reset(struct mt7996_dev *dev, bool force);
++int mt7996_dma_reset(struct mt7996_dev *dev, bool force);
+ void mt7996_dma_prefetch(struct mt7996_dev *dev);
+ void mt7996_dma_rx_napi_disable(struct mt7996_dev *dev);
+ void mt7996_dma_cleanup(struct mt7996_dev *dev);
+@@ -1259,6 +1260,8 @@ void mt7996_dual_hif_set_irq_mask(struct mt7996_dev *dev, bool write_reg,
+ 
+ static inline void mt7996_irq_enable(struct mt7996_dev *dev, u32 mask)
+ {
++	if (READ_ONCE(dev->recovery.failed))
++		return;
+ 	if (dev->hif2)
+ 		mt7996_dual_hif_set_irq_mask(dev, false, 0, mask);
+ 	else
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -605,8 +605,10 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
+ 
+ 	err = mt76_npu_send_msg(npu, 4, WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+ 				0, GFP_KERNEL);
+-	if (err)
++	if (err) {
++		dev_err(dev->mt76.dev, "NPU stop SET4 failed: %d\n", err);
+ 		goto unlock;
++	}
+ 
+ 	for (i = 0; i < 10; i++) {
+ 		err = mt76_npu_get_msg(npu, 3, WLAN_FUNC_GET_WAIT_NPU_INFO,
+@@ -618,12 +620,15 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
+ 		usleep_range(10000, 15000);
+ 	}
+ 
+-	if (!err)
++	if (!err) {
+ 		err = mt76_npu_send_msg(npu, 6,
+ 					WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+ 					0, GFP_KERNEL);
+-	else
+-		dev_err(dev->mt76.dev, "npu stop failed\n");
++		if (err)
++			dev_err(dev->mt76.dev, "NPU stop SET6 failed: %d\n", err);
++	} else {
++		dev_err(dev->mt76.dev, "NPU stop GET3 did not become idle: %d\n", err);
++	}
+ unlock:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+--- a/scan.c
++++ b/scan.c
+@@ -27,12 +27,14 @@ static void mt76_scan_phy_complete(struct mt76_phy *phy, bool abort)
+ 		return;
+ 
+ 	clear_bit(MT76_SCANNING, &phy->state);
++	abort |= test_bit(MT76_MCU_RESET, &dev->phy.state);
+ 
+ 	if (phy->main_chandef.chan &&
+ 	    !test_bit(MT76_MCU_RESET, &dev->phy.state)) {
+ 		bool offchannel = phy->offchannel;
+ 
+-		__mt76_set_channel(phy, &phy->main_chandef, false);
++		if (__mt76_set_channel(phy, &phy->main_chandef, false))
++			abort = true;
+ 		if (offchannel)
+ 			mt76_offchannel_notify(phy, false);
+ 	} else {
+@@ -178,6 +180,8 @@ void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 
+ 	if (!dev->scan.req || !mt76_phy_scanning(phy))
+ 		return;
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state))
++		goto abort;
+ 
+ 	req = &dev->scan.req->req;
+ 
+@@ -199,7 +203,8 @@ void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 
+ 	if (phy->scan.chan && phy->num_sta && phy->offchannel) {
+ 		phy->scan.chan = NULL;
+-		mt76_set_channel(phy, &phy->main_chandef, false);
++		if (mt76_set_channel(phy, &phy->main_chandef, false))
++			goto abort;
+ 		mt76_offchannel_notify(phy, false);
+ 		goto out;
+ 	}
+@@ -210,7 +215,11 @@ void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 
+ 	if (offchannel)
+ 		mt76_offchannel_notify(phy, true);
+-	mt76_set_channel(phy, &chandef, offchannel);
++	if (mt76_set_channel(phy, &chandef, offchannel)) {
++		if (offchannel && !test_bit(MT76_MCU_RESET, &dev->phy.state))
++			mt76_offchannel_notify(phy, false);
++		goto abort;
++	}
+ 
+ 	if (!req->n_ssids)
+ 		goto out;
+@@ -238,6 +247,12 @@ out:
+ 						  (req->duration >> 5)));
+ 
+ 	wiphy_delayed_work_queue(phy->hw->wiphy, &phy->scan_work, duration);
++	return;
++
++abort:
++	mutex_lock(&dev->mutex);
++	mt76_scan_phy_complete(phy, true);
++	mutex_unlock(&dev->mutex);
+ }
+ 
+ int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
